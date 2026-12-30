@@ -10,6 +10,15 @@
 
 **Local-first · Bring your own API key · No AfterMeet cloud in the middle**
 
+## Get the code
+
+### Clone with Git (recommended)
+
+
+```bash
+git clone https://github.com/Yashraj0888/GMeet_Buddy.git
+```
+
 | | |
 |---|---|
 | **Version** | 3.5.7 |
@@ -134,10 +143,9 @@ Before you start, make sure you have:
 
 ### Option A — Clone with Git (recommended)
 
-Replace the URL with your fork or the official repo once it is published:
 
 ```bash
-[git clone https://github.com/Yashraj0888/extension.git
+[git clone https://github.com/Yashraj0888/GMeet_Buddy.git
 ```
 
 ```bash
