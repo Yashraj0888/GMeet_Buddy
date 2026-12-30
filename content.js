@@ -23,12 +23,16 @@
   let captionObserver = null;
   let harvestTimer = null;
   let ccInitialized = false;
+  let ccEnableAttempts = 0;
+  const CC_ENABLE_MAX_ATTEMPTS = 40;
   let meetingId = null;
   let saveInterval = null;
   let capturePromptShown = false;
   let bootStarted = false;
   let promptInFlight = false;
   let localUserName = '';
+  let callEndHooked = false;
+  let leftCallTimer = null;
   let participantCountHint = 0;
   const MAX_LINES_PER_ENTRY = 10;
   /** Widget chrome mode: expanded | minimized | mini */
@@ -186,25 +190,37 @@
     return filtered.map((entry) => `[${entry.timestamp}] ${entry.speaker}: ${entry.text}`).join("\n");
   }
 
-  async function finishMeetingWithPrefs(isAutoTriggered) {
-    freezeDraft();
-    if (transcriptEntries.length === 0) {
-      if (!isAutoTriggered) {
-        uiAlert("No meeting speech captured yet. Make sure captions are ON and people are speaking.", "Nothing to save");
-      }
-      return;
-    }
-    if (isGenerating || exportDispatched) return;
-    removeWidget();
-    isGenerating = true;
-    exportDispatched = true;
-    if (saveInterval) clearInterval(saveInterval);
+  function defaultExportPrefs() {
+    return {
+      scope: "full",
+      focusSpeaker: localUserName || "",
+      download: false,
+      format: "pdf",
+      structured: true,
+    };
+  }
 
-    finalizeSpeakersBeforeSave();
-    const prefs = await askExportPreferencesForm(Array.from(participants));
-    const meetingTitle = getMeetingTitle();
-    const duration = Math.round((Date.now() - meetingStartTime.getTime()) / 60000) + " mins";
-    const meeting = {
+  function persistCompletedMeeting(meeting) {
+    chrome.storage.local.get(["meetings_meta"], (result) => {
+      const meta = result.meetings_meta || [];
+      const idx = meta.findIndex((m) => m.id === meetingId);
+      const metaEntry = {
+        id: meeting.id, title: meeting.title, date: meeting.date,
+        duration: meeting.duration, participantCount: meeting.participantCount,
+        status: "completed", isFavorite: false, isPinned: false, platform: "meet"
+      };
+      if (idx >= 0) meta[idx] = metaEntry; else meta.unshift(metaEntry);
+      chrome.storage.local.set({
+        ["meeting_" + meetingId]: meeting,
+        meetings_meta: meta,
+        lastMeetingId: meetingId,
+        openMeetingTab: "summary"
+      });
+    });
+  }
+
+  function buildCompletedMeeting(meetingTitle, duration) {
+    return {
       id: meetingId,
       title: meetingTitle,
       date: meetingStartTime.toISOString(),
@@ -223,27 +239,10 @@
       transcriptConfidence: 0.9,
       recordedBy: getRecordedByName()
     };
+  }
 
-    chrome.storage.local.get(["meetings_meta"], (result) => {
-      const meta = result.meetings_meta || [];
-      const idx = meta.findIndex((m) => m.id === meetingId);
-      const metaEntry = {
-        id: meeting.id, title: meeting.title, date: meeting.date,
-        duration: meeting.duration, participantCount: meeting.participantCount,
-        status: "completed", isFavorite: false, isPinned: false, platform: "meet"
-      };
-      if (idx >= 0) meta[idx] = metaEntry; else meta.unshift(metaEntry);
-      chrome.storage.local.set({
-        ["meeting_" + meetingId]: meeting,
-        meetings_meta: meta,
-        lastMeetingId: meetingId,
-        openMeetingTab: "summary"
-      });
-    });
-
-    setPreview("Generating summary…");
+  function sendGenerateAndOpenApp(prefs, meetingTitle, duration) {
     const transcript = filterTranscriptForScope(prefs.scope, prefs.focusSpeaker);
-
     chrome.runtime.sendMessage(
       {
         type: "AUTO_GENERATE_AND_DOWNLOAD",
@@ -269,40 +268,100 @@
     );
   }
 
+  async function finishMeetingWithPrefs(isAutoTriggered) {
+    freezeDraft();
+    if (transcriptEntries.length === 0) {
+      if (!isAutoTriggered) {
+        uiAlert("No meeting speech captured yet. Make sure captions are ON and people are speaking.", "Nothing to save");
+      }
+      return;
+    }
+    if (isGenerating || exportDispatched) return;
+    removeWidget();
+    isGenerating = true;
+    exportDispatched = true;
+    if (saveInterval) clearInterval(saveInterval);
+
+    finalizeSpeakersBeforeSave();
+    // Auto end-of-call must NOT wait on a modal — Meet navigates away immediately.
+    const prefs = isAutoTriggered
+      ? defaultExportPrefs()
+      : await askExportPreferencesForm(Array.from(participants));
+    const meetingTitle = getMeetingTitle();
+    const duration = Math.round((Date.now() - meetingStartTime.getTime()) / 60000) + " mins";
+    persistCompletedMeeting(buildCompletedMeeting(meetingTitle, duration));
+    setPreview("Generating summary…");
+    sendGenerateAndOpenApp(prefs, meetingTitle, duration);
+  }
+
   console.log("[AI Note-Taker] v6 loaded on", location.href);
 
   function isMeetingRoom() {
-    // Real Meet rooms use a 3-4-3 lowercase-letter code. Paths such as
-    // /home, /landing, /new and /lookup are navigation pages, not calls.
-    return /^\/[a-z]{3}-[a-z]{4}-[a-z]{3}\/?$/i.test(window.location.pathname);
+    // Real Meet rooms use hyphenated letter codes (usually 3-4-3).
+    // Classic: /abc-defg-hij  ·  Newer Meet UI: /meet/abc-defg-hij
+    // Paths such as /home, /landing, /new and /lookup are not calls.
+    const path = window.location.pathname.replace(/\/+$/, "") || "/";
+    if (/^\/(home|landing|new|lookup|_meet)(\/|$)/i.test(path)) return false;
+    return /^\/(?:meet\/)?[a-z0-9]{2,}-[a-z0-9]{2,}-[a-z0-9]{2,}$/i.test(path);
+  }
+
+  function controlLabel(el) {
+    return [
+      el.getAttribute("aria-label"),
+      el.getAttribute("data-tooltip"),
+      el.getAttribute("aria-description"),
+      el.getAttribute("title"),
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
   }
 
   function isInActiveMeeting() {
     if (!isMeetingRoom()) return false;
-    return Array.from(document.querySelectorAll('button')).some((button) => {
-      const label = (button.getAttribute('aria-label') || '').toLowerCase();
+    // Pre-join still sits on the meeting-code URL; wait until in-call controls exist.
+    return Array.from(document.querySelectorAll("button,[role='button']")).some((el) => {
+      const label = controlLabel(el);
+      if (!label) return false;
       return (
-        label.includes('turn on captions') ||
-        label.includes('turn off captions') ||
-        label.includes('leave call') ||
-        label.includes('end call')
+        /turn (on|off) captions/.test(label) ||
+        /captions and translation/.test(label) ||
+        /(^|\b)(show|hide) captions\b/.test(label) ||
+        /leave (call|meeting)/.test(label) ||
+        /end (call|meeting)/.test(label) ||
+        /\bhang ?up\b/.test(label)
       );
     });
   }
 
   function activateForMeetingRoute() {
     // Left the call (or still on pre-join) — allow asking again on the next join.
+    // If we were capturing and in-call controls disappear, finish + open notes
+    // (debounced so a brief Meet UI remount doesn't finalize mid-call).
     if (!isInActiveMeeting()) {
+      if (bootStarted && !exportDispatched && transcriptEntries.length > 0 && !leftCallTimer) {
+        leftCallTimer = setTimeout(() => {
+          leftCallTimer = null;
+          if (!isInActiveMeeting() && bootStarted && !exportDispatched && transcriptEntries.length > 0) {
+            console.log("[AI Note-Taker] Left active call — auto-exporting notes");
+            dispatchAutoExport();
+          }
+        }, 1800);
+      }
       if (!bootStarted && !promptInFlight) capturePromptShown = false;
       return;
+    }
+    if (leftCallTimer) {
+      clearTimeout(leftCallTimer);
+      leftCallTimer = null;
     }
     if (capturePromptShown || bootStarted) return;
     askToTakeNotesThenBoot();
   }
 
   // Meet uses client-side navigation. Keep the content script dormant on
-  // /home and on the pre-join screen, then activate only after the in-call
-  // controls exist. Polling also handles joining through SPA navigation.
+  // /home and on the pre-join screen, then ask + activate only after the
+  // in-call controls exist. Polling also handles joining through SPA navigation.
   setTimeout(activateForMeetingRoute, 500);
   setInterval(activateForMeetingRoute, 750);
 
@@ -352,7 +411,10 @@
       saveInterval = setInterval(saveMeetingToStorage, 30000);
       initWidget();
       restoreWidgetState();
+      ccInitialized = false;
+      ccEnableAttempts = 0;
       autoEnableCaptions();
+      setTimeout(autoEnableCaptions, 1500);
       setTimeout(autoEnableCaptions, 4000);
       startHarvester();
       setupCallEndDetection();
@@ -908,44 +970,178 @@
   }
 
   // ============ AUTO CAPTIONS — target the REAL toggle, never settings ============
+  // Newer Meet uses a "Captions and translation" control: hover reveals
+  // "Turn on captions". A bare click on the parent often does nothing useful,
+  // so we hover → click the real toggle, then fall back to the "c" shortcut.
+  function isEditableFocused() {
+    const el = document.activeElement;
+    if (!el) return false;
+    if (el.isContentEditable) return true;
+    const tag = (el.tagName || "").toLowerCase();
+    return tag === "input" || tag === "textarea" || tag === "select";
+  }
+
+  function isVisibleControl(el) {
+    if (!el || !el.getBoundingClientRect) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function hoverControl(el) {
+    const opts = { bubbles: true, cancelable: true, view: window };
+    ["pointerover", "pointerenter", "mouseover", "mouseenter"].forEach((type) => {
+      el.dispatchEvent(new MouseEvent(type, opts));
+    });
+  }
+
+  function clickControl(el) {
+    if (!el) return false;
+    try {
+      el.focus?.({ preventScroll: true });
+    } catch (_) {}
+    el.click();
+    return true;
+  }
+
+  function findCaptionControls() {
+    const nodes = Array.from(
+      document.querySelectorAll("button,[role='button'],[role='menuitem'],[role='option']")
+    );
+    const scored = [];
+    for (const el of nodes) {
+      const l = controlLabel(el) || String(el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+      if (!l) continue;
+      if (/settings|open caption|customize|font|language of|translate speech|translated captions/.test(l)) {
+        continue;
+      }
+      let kind = "";
+      if (/turn off captions|hide captions|captions (are )?on\b/.test(l)) kind = "off";
+      else if (/turn on captions|show captions|captions (are )?off\b/.test(l)) kind = "on";
+      else if (/captions and translation|captions & translation|\bcaptions\b/.test(l)) kind = "parent";
+      else if ((el.getAttribute("jscontroller") || "") === "so3B2b") kind = "legacy";
+      if (!kind) continue;
+      scored.push({ el, kind, label: l, visible: isVisibleControl(el) });
+    }
+    return scored;
+  }
+
+  function areCaptionsEnabled() {
+    const controls = findCaptionControls();
+    if (controls.some((c) => c.kind === "off")) return true;
+    return controls.some(
+      (c) =>
+        (c.kind === "on" || c.kind === "parent" || c.kind === "legacy") &&
+        c.el.getAttribute("aria-pressed") === "true"
+    );
+  }
+
+  function tryCaptionKeyboardShortcut() {
+    if (isEditableFocused()) return false;
+    const target = document.activeElement && document.activeElement !== document.body
+      ? document.activeElement
+      : document.body || document.documentElement;
+    const fire = (key, shiftKey) => {
+      const opts = {
+        key,
+        code: "KeyC",
+        keyCode: 67,
+        which: 67,
+        bubbles: true,
+        cancelable: true,
+        shiftKey: !!shiftKey,
+      };
+      target.dispatchEvent(new KeyboardEvent("keydown", opts));
+      target.dispatchEvent(new KeyboardEvent("keyup", opts));
+    };
+    // Meet docs: "c" or Shift+C toggles captions.
+    fire("c", false);
+    return true;
+  }
+
   function autoEnableCaptions() {
     if (ccInitialized) return;
 
     try {
-      const buttons = Array.from(document.querySelectorAll('button'));
-
-      // If we're still on the pre-join screen, there's nothing to do yet.
-      // Only ~2-3 buttons exist there; in-call UI has 20+.
-      if (buttons.length < 6) return;
-
-      // Prefer the actual caption TOGGLE button (label: "Turn on/off captions")
-      const toggleBtn = buttons.find(btn => {
-        const l = (btn.getAttribute('aria-label') || '').toLowerCase();
-        return l.includes('turn on captions') || l.includes('turn off captions');
-      });
-
-      const ccBtn = toggleBtn || buttons.find(btn => {
-        const jsctl = btn.getAttribute('jscontroller') || '';
-        const l = (btn.getAttribute('aria-label') || '').toLowerCase();
-        // Must be the toggle handler, NOT settings
-        return jsctl === 'so3B2b' && !l.includes('settings') && !l.includes('open');
-      });
-
-      if (!ccBtn) return;   // not in call yet, or toggle hidden — retry next tick
-
-      const label = (ccBtn.getAttribute('aria-label') || '').toLowerCase();
-      const isPressed = ccBtn.getAttribute('aria-pressed') === 'true';
-
-      if (isPressed || label.includes('turn off captions') || label.includes('hide captions')) {
-        console.log("[AI Note-Taker] Captions already enabled. Not touching them.");
+      if (areCaptionsEnabled()) {
+        console.log("[AI Note-Taker] Captions already enabled.");
         ccInitialized = true;
         return;
       }
 
-      console.log("[AI Note-Taker] Enabling captions once.");
-      ccBtn.click();
-      ccInitialized = true;
-    } catch (e) {}
+      const buttons = Array.from(document.querySelectorAll("button,[role='button']"));
+      // Pre-join still has few controls; wait for the in-call bar.
+      if (buttons.length < 6) return;
+
+      if (ccEnableAttempts >= CC_ENABLE_MAX_ATTEMPTS) {
+        if (ccEnableAttempts === CC_ENABLE_MAX_ATTEMPTS) {
+          console.warn("[AI Note-Taker] Could not auto-enable captions — turn CC on manually (or press C).");
+          setPreview("Turn on Meet captions (CC or press C) to capture");
+          ccEnableAttempts += 1;
+        }
+        return;
+      }
+      ccEnableAttempts += 1;
+
+      const controls = findCaptionControls();
+      const turnOn = controls.find((c) => c.kind === "on" && c.visible)
+        || controls.find((c) => c.kind === "on");
+      if (turnOn) {
+        console.log("[AI Note-Taker] Enabling captions via toggle:", turnOn.label);
+        clickControl(turnOn.el);
+        setTimeout(() => {
+          if (areCaptionsEnabled()) ccInitialized = true;
+        }, 600);
+        return;
+      }
+
+      // Newer Meet: hover "Captions and translation" to reveal "Turn on captions".
+      const parent = controls.find((c) => c.kind === "parent" && c.visible)
+        || controls.find((c) => c.kind === "parent")
+        || controls.find((c) => c.kind === "legacy" && c.visible);
+      if (parent) {
+        console.log("[AI Note-Taker] Opening captions flyout:", parent.label);
+        hoverControl(parent.el);
+        setTimeout(() => {
+          if (ccInitialized || areCaptionsEnabled()) {
+            ccInitialized = true;
+            return;
+          }
+          const afterHover = findCaptionControls();
+          const revealed = afterHover.find((c) => c.kind === "on");
+          if (revealed) {
+            console.log("[AI Note-Taker] Enabling captions from flyout:", revealed.label);
+            clickControl(revealed.el);
+          } else {
+            // Some builds toggle on clicking the parent itself.
+            clickControl(parent.el);
+          }
+          setTimeout(() => {
+            if (areCaptionsEnabled()) {
+              ccInitialized = true;
+            } else if (ccEnableAttempts >= 8 && ccEnableAttempts % 4 === 0) {
+              console.log("[AI Note-Taker] Captions still off — trying keyboard shortcut C");
+              tryCaptionKeyboardShortcut();
+            }
+          }, 500);
+        }, 350);
+        return;
+      }
+
+      // Last resort once the call UI is clearly up.
+      if (ccEnableAttempts >= 6) {
+        console.log("[AI Note-Taker] No captions button found — trying keyboard shortcut C");
+        tryCaptionKeyboardShortcut();
+        setTimeout(() => {
+          if (areCaptionsEnabled()) ccInitialized = true;
+        }, 500);
+      }
+    } catch (e) {
+      console.warn("[AI Note-Taker] autoEnableCaptions error:", e);
+    }
   }
 
   // ============ NOISE FILTER ============
@@ -2150,21 +2346,33 @@
   }
 
   // ============ MEETING END DETECTION & AUTO-EXPORT ============
-  function setupCallEndDetection() {
-    document.addEventListener('click', (e) => {
-      const btn = e.target.closest('button, a');
-      if (btn) {
-        const label = (btn.getAttribute('aria-label') || '').toLowerCase();
-        const jsname = (btn.getAttribute('jsname') || '');
-        if (label.includes('leave call') || label.includes('end call') || jsname === 'CQ3A7e') {
-          console.log("[AI Note-Taker] Meeting ended. Auto-exporting...");
-          dispatchAutoExport();
-        }
-      }
-    });
+  function isLeaveCallControl(el) {
+    if (!el) return false;
+    const label = controlLabel(el);
+    const jsname = el.getAttribute("jsname") || "";
+    if (jsname === "CQ3A7e") return true;
+    return (
+      /leave (call|meeting)/.test(label) ||
+      /end (call|meeting)/.test(label) ||
+      /\bhang ?up\b/.test(label) ||
+      /\bleave\b/.test(label) && /\b(call|meeting)\b/.test(label)
+    );
+  }
 
-    window.addEventListener('pagehide', handlePageExit);
-    window.addEventListener('beforeunload', handlePageExit);
+  function setupCallEndDetection() {
+    if (callEndHooked) return;
+    callEndHooked = true;
+    document.addEventListener("click", (e) => {
+      const btn = e.target.closest("button, a, [role='button']");
+      if (!btn || !isLeaveCallControl(btn)) return;
+      console.log("[AI Note-Taker] Leave/end clicked — auto-exporting notes");
+      // Fire immediately (no prefs modal) so the background worker keeps running
+      // after Meet navigates away.
+      dispatchAutoExport();
+    }, true);
+
+    window.addEventListener("pagehide", handlePageExit);
+    window.addEventListener("beforeunload", handlePageExit);
   }
 
   // One-shot export that runs ENTIRELY in the background worker, so the
@@ -2172,6 +2380,7 @@
   function dispatchAutoExport() {
     if (exportDispatched) return;
     if (transcriptEntries.length === 0) return;
+    // Skip export prefs UI — Meet leaves the page too quickly for a modal.
     finishMeetingWithPrefs(true);
   }
 

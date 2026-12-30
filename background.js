@@ -37,8 +37,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   if (request.type === "AUTO_GENERATE_AND_DOWNLOAD") {
     (async () => {
+      let notesRes = null;
+      let generateError = null;
       try {
-        const notesRes = await handleGenerateNotes(request.data);
+        notesRes = await handleGenerateNotes(request.data);
         // Persist summary for the app Summary tab.
         if (request.data.meetingId && notesRes.rawText) {
           await saveMeetingSummary(request.data.meetingId, notesRes.rawText);
@@ -64,19 +66,31 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             format: request.data.format || settings.docFormat || "pdf",
           });
         }
-        if (request.data.openApp !== false) {
+      } catch (e) {
+        generateError = e;
+        console.error("[AI Note-Taker Background Auto-Export Error]:", e);
+      }
+
+      // Always open the notes app when requested — even if AI summary failed —
+      // so the saved transcript is still reachable after the call ends.
+      if (request.data.openApp !== false) {
+        try {
           if (request.data.meetingId) {
             await chrome.storage.local.set({
               lastMeetingId: request.data.meetingId,
-              openMeetingTab: "summary",
+              openMeetingTab: notesRes?.rawText ? "summary" : "transcript",
             });
           }
           chrome.tabs.create({ url: chrome.runtime.getURL("app/app.html") });
+        } catch (openErr) {
+          console.error("[AI Note-Taker] Failed to open app:", openErr);
         }
+      }
+
+      if (generateError) {
+        sendResponse({ success: false, error: generateError.message });
+      } else {
         sendResponse({ success: true, data: notesRes });
-      } catch (e) {
-        console.error("[AI Note-Taker Background Auto-Export Error]:", e);
-        sendResponse({ success: false, error: e.message });
       }
     })();
     return true;
