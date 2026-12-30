@@ -132,18 +132,11 @@ export function resolveSelfSpeakerName(meeting) {
   const recordedBy = String(meeting.recordedBy || "").trim();
   if (recordedBy && !SELF_SPEAKER_ALIASES.test(recordedBy)) return recordedBy;
 
-  const rosterNames = (meeting.participants || [])
-    .map((p) => String(p || "").trim())
-    .filter((p) => p && !SELF_SPEAKER_ALIASES.test(p));
-
-  if (rosterNames.length === 1) return rosterNames[0];
-
-  const spoke = new Set();
-  for (const e of meeting.transcript || []) {
-    const n = String(e.speaker || "").trim();
-    if (n && !SELF_SPEAKER_ALIASES.test(n)) spoke.add(n);
-  }
-  if (spoke.size === 1) return [...spoke][0];
+  // Only fall back to the roster when it holds one person who has no transcript
+  // lines of their own. Otherwise that person is somebody other than "You".
+  const roster = (meeting.participants || []).map((p) => String(p || "").trim()).filter(Boolean);
+  const spoke = (meeting.transcript || []).some((e) => String(e.speaker || "").trim() === roster[0]);
+  if (roster.length === 1 && !spoke) return roster[0];
 
   return recordedBy || "You";
 }

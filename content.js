@@ -31,10 +31,17 @@
   let bootStarted = false;
   let promptInFlight = false;
   let localUserName = '';
+  // Placeholder for speech Meet hasn't labelled. Never guess a real person here.
+  const UNKNOWN_SPEAKER = 'Unknown speaker';
+  // Used to notice a wrong saved name: Meet labels our own captions "You", so a
+  // name that heads somebody else's captions can't also be ours.
+  let selfCaptionSeen = false;
+  const otherCaptionNames = new Set();
   let callEndHooked = false;
   let leftCallTimer = null;
   let participantCountHint = 0;
   const MAX_LINES_PER_ENTRY = 10;
+  const MAX_NAME_LENGTH = 80;
   /** Widget chrome mode: expanded | minimized | mini */
   let widgetMode = "mini";
   let recordingStartedAt = Date.now();
@@ -1181,7 +1188,7 @@
     /^circle$/i,
     /^beta$/i,
     /^replay$/i,
-    /^pin/i,
+    /^pin\b/i,
     // Language entries from caption settings — only actual language names,
     // not arbitrary capitalized words (those are real participant names).
     /^(english|french|spanish|german|italian|portuguese|dutch|russian|ukrainian|polish|czech|slovak|hungarian|romanian|bulgarian|croatian|serbian|slovenian|greek|turkish|arabic|hebrew|persian|urdu|hindi|bengali|tamil|telugu|kannada|malayalam|marathi|gujarati|punjabi|thai|vietnamese|indonesian|malay|filipino|chinese|japanese|korean|swedish|norwegian|danish|finnish|icelandic|estonian|latvian|lithuanian|afrikaans|swahili|hausa|yoruba|zulu|amharic|kazakh|uzbek|azerbaijani|georgian|armenian|mongolian|nepali|sinhala|khmer|lao|burmese)(\s\([^)]+\))?$/i,
@@ -1219,7 +1226,7 @@
   // Speaker-token cleanup (Meet prefixes own captions with "You" / "M ")
   function stripSpeakerPrefix(clean) {
     return clean
-      .replace(/^(you|me)\s*[:,]?\s*/i, '')
+      .replace(/^(you|me)\b\s*[:,]?\s*/i, '')
       .replace(/^captions?\s*:/i, '')
       .replace(/^m\s+/i, '')   // Meet's "M " initial prefix for your own captions
       .trim();
@@ -1270,7 +1277,7 @@
   // De-uglify a speaker name and strip anything that isn't a real person's name.
   function cleanSpeaker(name) {
     let n = cleanText(name)
-      .replace(/^(you|me|speaker|participant|captions?)\s*[:,]?\s*/i, '')
+      .replace(/^(you|me|speaker|participant|captions?)\b\s*[:,]?\s*/i, '')
       .replace(/^m\s+/i, '')
       .replace(/\s*:\s*$/, '')
       .trim();
@@ -1295,6 +1302,11 @@
   }
 
   function detectLocalUserName() {
+    const name = scanForLocalUserName();
+    return selfCaptionSeen && otherCaptionNames.has(name.toLowerCase()) ? '' : name;
+  }
+
+  function scanForLocalUserName() {
     try {
       const ariaNodes = document.querySelectorAll('[aria-label]');
       for (const el of ariaNodes) {
@@ -1369,8 +1381,6 @@
     if (localUserName && localUserName !== 'You') return localUserName;
     const detected = detectLocalUserName();
     if (detected) return detected;
-    const roster = [...participants].filter((p) => p && !/^(you|me)$/i.test(String(p).trim()));
-    if (roster.length === 1) return roster[0];
     return localUserName || 'You';
   }
 
@@ -1408,13 +1418,19 @@
     return 'You';
   }
 
-  function isSelfCaptionRow(row) {
-    if (!row) return false;
-    const spkEl = row.querySelector(MODERN_SPEAKER_SEL);
-    if (spkEl && isSelfSpeakerLabel(spkEl.innerText || spkEl.textContent || '')) return true;
-    const aria = (row.getAttribute('aria-label') || '').toLowerCase();
-    if (aria.startsWith('you ') || aria.includes(' you said') || aria.startsWith('you:')) return true;
-    return false;
+  // A wrong saved name would file our speech under another participant. Undo it.
+  function noteCaptionHeader(header, isSelf) {
+    if (isSelf) selfCaptionSeen = true;
+    else if (header) otherCaptionNames.add(cleanSpeaker(header).toLowerCase());
+
+    if (!selfCaptionSeen || !localUserName || localUserName === 'You') return;
+    if (!otherCaptionNames.has(localUserName.toLowerCase())) return;
+    localUserName = 'You';
+    participants.add('You');
+    for (const entry of transcriptEntries) {
+      if (entry._self) entry.speaker = 'You';
+    }
+    try { chrome.storage.local.remove('localDisplayName'); } catch (e) {}
   }
 
   function resolveSpeaker(rawSpeaker, options = {}) {
@@ -1423,12 +1439,15 @@
       const self = resolveSelfSpeakerName();
       if (self) return self;
     }
+    // Text from a caption row's name slot is a name by position. Don't apply the
+    // looksLikeName heuristics, which reject "priya", "Dr. Rao" or "Bob (Acme)".
+    if (options.isHeader) {
+      const header = cleanSpeaker(raw).slice(0, MAX_NAME_LENGTH);
+      if (header && header !== UNKNOWN_SPEAKER) trackSpeaker(header);
+      return header;
+    }
     const fromInitial = parseMeetInitialSpeaker(raw);
     if (fromInitial) {
-      if (!localUserName) {
-        localUserName = fromInitial;
-        try { chrome.storage.local.set({ localDisplayName: fromInitial }); } catch (e) {}
-      }
       trackSpeaker(fromInitial);
       return fromInitial;
     }
@@ -1513,40 +1532,22 @@
     return speaker || resolveSelfSpeakerName() || 'Speaker';
   }
 
-  // Best-effort speaker for a caption block element: look for a name inside the
-  // block's own subtree (Meet renders the speaker name as a header inside the
-  // block). No ancestor walk — that picks up sidebar/participant-panel junk.
-  function extractBlockSpeaker(block) {
-    const subNodes = Array.from(block.querySelectorAll('div, span'));
-    for (const el of [block, ...subNodes]) {
-      if (el === block) continue;
-      const t = cleanText(el.innerText || el.textContent || '');
-      if (!t || t.length > 40) continue;
-      if (el.children.length > 0) continue;   // leaf only
-      if (isSelfSpeakerLabel(t)) return resolveSelfSpeakerName();
-      const cleaned = cleanSpeaker(t);
-      if (cleaned && looksLikeName(cleaned) && !isNoise(cleaned)) {
-        return cleaned;
-      }
-    }
-    return '';
-  }
-
   // ============ SHARED CAPTURE + MERGE ============
   // Registers a unique speaker name (de-uglified) and keeps the participant list.
   // Dedupes near-identical forms ("Milan" vs "Milan Dasgupta") so one person
   // never inflates the count.
   function trackSpeaker(name) {
     const n = cleanSpeaker(name);
-    if (!n || n.length > 40) return;
+    if (!n || n.length > MAX_NAME_LENGTH || n === UNKNOWN_SPEAKER) return;
     if (/^m\s+[A-Z]/.test(n)) return;   // reject "M Milan Dasgupta" style
     if (n.toLowerCase() === 'participant') return;
     if (isNoise(n)) return;
 
-    const key = n.toLowerCase().replace(/\s+/g, '');
+    // Compare whole words, so "Raj" and "Rajat Bhapri" stay two people.
+    const key = n.toLowerCase();
     for (const existing of participants) {
-      const ek = existing.toLowerCase().replace(/\s+/g, '');
-      if (key === ek || key.includes(ek) || ek.includes(key)) {
+      const ek = existing.toLowerCase();
+      if (key === ek || key.startsWith(ek + ' ') || ek.startsWith(key + ' ')) {
         return;   // already have this person (or a prefix form of them)
       }
     }
@@ -1745,7 +1746,7 @@
     }, CAPTION_SETTLE_MS);
   }
 
-  function startDraft(speaker, text, nowMs) {
+  function startDraft(speaker, text, nowMs, isSelf) {
     const ts = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     transcriptEntries.push({
       speaker,
@@ -1753,6 +1754,7 @@
       timestamp: ts,
       _ts: nowMs,
       _draft: true,
+      _self: !!isSelf,
     });
     scheduleSettle();
     trackSpeaker(speaker);
@@ -1765,18 +1767,8 @@
   // line when Meet stops revising it (settle) or a new speaker/turn starts.
   function ingestLiveCaption(speaker, fullText, options = {}) {
     speaker = resolveSpeaker(speaker, options);
-    let full = stripEmbeddedSpeaker(fullText, speaker);
-
-    if (!speaker) {
-      const inline = full.match(/^(.{1,40}?)\s*:\s*(.{2,})$/);
-      if (inline) {
-        const nameGuess = resolveSpeaker(inline[1], options);
-        if (nameGuess && !/^(https?|ftp|file|data|mailto|tel|ws|wss|chrome|chrome-extension):?$/i.test(inline[1])) {
-          speaker = nameGuess;
-          full = stripEmbeddedSpeaker(inline[2], speaker);
-        }
-      }
-    }
+    // Row captures already hold speech only, so a leading "You" there is a spoken word.
+    const full = options.isHeader ? cleanText(fullText) : stripEmbeddedSpeaker(fullText, speaker);
 
     if (full.length < 2) return false;
     if (isNoise(full)) return false;
@@ -1785,12 +1777,13 @@
 
     const nowMs = Date.now();
     const last = transcriptEntries[transcriptEntries.length - 1];
-    if (!speaker) {
-      if (options.isSelf) speaker = resolveSelfSpeakerName();
-      if (!speaker && last && nowMs - last._ts < 8000) speaker = last.speaker;
-      if (!speaker) speaker = resolveSelfSpeakerName();
+    if (!speaker) speaker = UNKNOWN_SPEAKER;
+    // Meet can render the words a moment before the name: fill in the name now.
+    if (last && last.speaker === UNKNOWN_SPEAKER && speaker !== UNKNOWN_SPEAKER
+      && mergeCaption(last.text, full) != null) {
+      last.speaker = speaker;
+      last._self = !!options.isSelf;
     }
-    if (!speaker) return false;
 
     const adopt = (entry, text) => {
       if (text !== entry.text) {
@@ -1841,7 +1834,7 @@
       }
     }
 
-    startDraft(speaker, full, nowMs);
+    startDraft(speaker, full, nowMs, options.isSelf);
     collapseLiveTranscript();
     return true;
   }
@@ -1868,10 +1861,7 @@
       resolveSelfSpeakerName();
       syncParticipantCountHint();
 
-      harvestSelfCaptions();
-      harvestModernRows();
-      captureFromCaptionPanel();
-      harvestLegacy();
+      harvestCaptions();
       observeCaptionPanel();
 
       if (transcriptEntries.length === 0 && ccInitialized) {
@@ -1896,9 +1886,7 @@
       if (harvestTimer) return;
       harvestTimer = setTimeout(() => {
         harvestTimer = null;
-        harvestSelfCaptions();
-        harvestModernRows();
-        captureFromCaptionPanel();
+        harvestCaptions();
       }, 80);
     });
     captionObserver._root = panel;
@@ -1920,122 +1908,87 @@
   const MODERN_SPEAKER_SEL = '.NWpY1d, .KcIKyf, .zs7s8d, span[jsname="YSxPC"], .zoN5jf';
   const MODERN_TEXT_SEL = '.ygicle, .VbkSUe, .bh44bd, .iTTPOb, span[jsname="tgaKEf"], div[jsname="tgaKEf"]';
 
-  // Meet currently renders the local caption with a literal "You" leaf next
-  // to the speech. This path intentionally does not depend on rotating class
-  // names: it finds that marker and walks up to the smallest visible container
-  // that also contains speech.
-  function harvestSelfCaptions() {
-    let processed = false;
-    const leaves = Array.from(document.querySelectorAll('div, span')).filter((el) => {
-      if (el.closest('#ai-notetaker-widget, #ai-notetaker-modal')) return false;
-      if (el.children.length > 0) return false;
-      return /^(you|me)$/i.test(cleanText(el.innerText || el.textContent || ''));
-    });
-
-    for (const marker of leaves) {
-      let block = marker.parentElement;
-      for (let depth = 0; block && depth < 7; depth++, block = block.parentElement) {
-        if (block === document.body) break;
-        const raw = cleanText(block.innerText || block.textContent || '');
-        if (!raw || raw.length < 5 || raw.length > 8000) continue;
-        if (!/^(you|me)\b/i.test(raw)) continue;
-
-        const speech = cleanText(raw.replace(/^(you|me)\s*[:,]?\s*/i, ''));
-        if (!speech || speech.length < 2) continue;
-        if (isNoise(speech) || !looksLikeRealCaptionText(speech)) continue;
-
-        const rect = block.getBoundingClientRect();
-        if (rect.width < 20 || rect.height < 10) continue;
-        if (rect.bottom < 0 || rect.top > window.innerHeight) continue;
-
-        if (blockLastText.get(block) === speech) break;
-        blockLastText.set(block, speech);
-        if (finalizeCapture(resolveSelfSpeakerName(), speech, { isSelf: true })) {
-          processed = true;
-        }
-        break;
-      }
+  // Every capture works on one caption ROW (one speaker's name + their words).
+  // Reading a container of several rows would credit everyone's speech to the
+  // first name in it.
+  function harvestCaptions() {
+    let rows = findKnownRows();
+    if (!rows.length) rows = findPanelRows();
+    if (!rows.length) {
+      harvestLegacy();
+      return;
     }
-    return processed;
+    // Note every name first, so a wrong saved self name is fixed before use.
+    for (const row of rows) noteCaptionHeader(row.name, isSelfSpeakerLabel(row.name));
+    for (const row of rows) {
+      const isSelf = isSelfSpeakerLabel(row.name);
+      const { text } = row;
+      if (text.length < 2 || isNoise(text) || !looksLikeRealCaptionText(text)) continue;
+
+      // Skip rows unchanged since the last poll. Meet may recreate nodes, in
+      // which case ingestLiveCaption matches by content instead.
+      const signature = `${row.name}\n${text}`;
+      if (blockLastText.get(row.el) === signature) continue;
+      blockLastText.set(row.el, signature);
+      finalizeCapture(row.name, text, { isSelf, isHeader: true });
+    }
   }
 
-  // ----- Strategy 0: modern caption rows (works even when panel heuristics fail) -----
-  function harvestModernRows() {
-    let processed = false;
-    const seen = new Set();
-
-    for (const selector of MODERN_ROW_SELECTORS) {
-      let rows;
-      try { rows = document.querySelectorAll(selector); } catch (_) { continue; }
-      for (const row of rows) {
-        if (seen.has(row)) continue;
-        seen.add(row);
-        if (row.closest('#ai-notetaker-widget')) continue;
-
-        const spkEl = row.querySelector(MODERN_SPEAKER_SEL);
-        const txtEl = row.querySelector(MODERN_TEXT_SEL);
-        const selfRow = isSelfCaptionRow(row);
-
-        let speaker = resolveSpeaker(
-          spkEl ? (spkEl.innerText || spkEl.textContent || '') : '',
-          { isSelf: selfRow }
-        );
-        let text = '';
-        if (txtEl) {
-          text = cleanText(txtEl.innerText || txtEl.textContent || '');
-        } else {
-          text = cleanText(row.innerText || row.textContent || '');
-          if (speaker && text.toLowerCase().startsWith(speaker.toLowerCase())) {
-            text = cleanText(text.slice(speaker.length).replace(/^[:\s]+/, ''));
-          }
-        }
-
-        if (!text || text.length < 2) continue;
-        if (isNoise(text)) continue;
-        if (!looksLikeRealCaptionText(text)) continue;
-
-        // Cheap per-node skip when literally unchanged since last poll; the
-        // node may still get recreated by Meet, in which case finalizeCapture's
-        // content-based matching (against actual transcript entries) takes over.
-        if (blockLastText.get(row) === text) continue;
-        blockLastText.set(row, text);
-
-        if (finalizeCapture(speaker, text, { isSelf: selfRow })) processed = true;
-      }
-    }
-
-    // Standalone caption text nodes (Meet often uses jsname=tgaKEf on the speech span)
-    let texts;
-    try { texts = document.querySelectorAll('[jsname="tgaKEf"]'); } catch (_) { texts = []; }
-    for (const el of texts) {
+  // ----- Strategy 0: rows found by Meet's known class / jsname values -----
+  function findKnownRows() {
+    // Outermost matches only: Meet nests these markers inside each other.
+    const outermost = (root, selector) => {
+      const all = Array.from(root.querySelectorAll(selector));
+      return all.filter((el) => !all.some((other) => other !== el && other.contains(el)));
+    };
+    const rows = [];
+    for (const el of outermost(document, MODERN_ROW_SELECTORS.join(','))) {
       if (el.closest('#ai-notetaker-widget')) continue;
-      // Skip if already handled as part of a modern row
-      if (el.closest(MODERN_ROW_SELECTORS.join(','))) continue;
-
-      const text = cleanText(el.innerText || el.textContent || '');
-      if (!text || text.length < 2) continue;
-      if (isNoise(text)) continue;
-      if (!looksLikeRealCaptionText(text)) continue;
-
-      let speaker = '';
-      let selfRow = false;
-      const row = el.parentElement;
-      if (row) {
-        selfRow = isSelfCaptionRow(row);
-        const spkEl = row.querySelector(MODERN_SPEAKER_SEL);
-        if (spkEl) {
-          speaker = resolveSpeaker(spkEl.innerText || spkEl.textContent || '', { isSelf: selfRow });
-        } else if (selfRow) {
-          speaker = resolveSelfSpeakerName();
-        }
+      const names = outermost(el, MODERN_SPEAKER_SEL);
+      const texts = outermost(el, MODERN_TEXT_SEL);
+      if (names.length === 1 && texts.length) {
+        rows.push({ el, name: elementText(names[0]), text: cleanText(texts.map(elementText).join(' ')) });
+        continue;
       }
-
-      if (blockLastText.get(el) === text) continue;
-      blockLastText.set(el, text);
-      if (finalizeCapture(speaker, text, { isSelf: selfRow })) processed = true;
+      // Several names means these markers sit on the list, not on one row.
+      const parsed = parseCaptionRows(el);
+      if (parsed.length) rows.push(...parsed);
+      else if (texts.length === 1) rows.push({ el, name: '', text: elementText(texts[0]) });
     }
+    return rows;
+  }
 
-    return processed;
+  function elementText(el) {
+    return cleanText(el.innerText || el.textContent || '');
+  }
+
+  // Number of separate text pieces in an element, ignoring buttons and icons.
+  function countTextPieces(el) {
+    if (el.matches('button, i, style, script, svg, select, [role="button"], [role="listbox"], [role="combobox"]')) return 0;
+    let count = 0;
+    for (const node of el.childNodes) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        const t = cleanText(node.nodeValue);
+        if (t && !/^[a-z]+(_[a-z]+)+$/.test(t)) count++;
+      } else if (node.nodeType === Node.ELEMENT_NODE) {
+        count += countTextPieces(node);
+      }
+    }
+    return count;
+  }
+
+  // Finds rows by shape, so it survives Meet renaming its classes: a row is a
+  // single-piece name followed by speech, and a list is a run of such rows.
+  function parseCaptionRows(el) {
+    const parts = Array.from(el.children).filter((child) => countTextPieces(child) > 0);
+    if (!parts.length) return [];
+    if (parts.length === 1) return parseCaptionRows(parts[0]);
+
+    const [first, ...rest] = parts;
+    const isList = countTextPieces(first) > 1
+      || rest.some((part) => part.querySelector('img') || (first.className && part.className === first.className));
+    if (isList) return parts.flatMap(parseCaptionRows);
+    return [{ el, name: elementText(first), text: cleanText(rest.map(elementText).join(' ')) }];
   }
 
   // ----- Strategy 1: real caption panel (found via caption buttons / aria) -----
@@ -2120,126 +2073,13 @@
     return null;
   }
 
-  // Walk the caption panel and process each caption BLOCK (the unit that holds
-  // a speaker name + their current text). Skips name-only elements and re-feeds
-  // only the new delta of each growing block.
-  function captureFromCaptionPanel() {
+  function findPanelRows() {
     const panel = findCaptionPanel();
-    if (!panel) return false;
-
-    const allNodes = Array.from(panel.querySelectorAll('div, span'));
-    // Bail if we latched onto a page-wide container (too many nodes / too much chrome)
-    if (allNodes.length > 800) return false;
-    const panelText = (panel.innerText || '').trim();
-    if (panelText.length > 12000) return false;
-
-    let processed = false;
-
-    // Pass 1: identify caption blocks — CONTAINER elements that hold a speaker
-    // name + speech. A valid block has 1-3 children, one of which is a name-like
-    // leaf, and its text is real speech. This excludes the big scroll container
-    // (many children) and leaf text spans.
-    const blocks = new Set();
-    for (const t of allNodes) {
-      if (t.closest('#ai-notetaker-widget')) continue;
-      if (t.children.length < 1 || t.children.length > 6) continue;
-      const raw = cleanText(t.innerText || t.textContent || '');
-      if (!raw || raw.length < 4) continue;
-      if (isNoise(raw)) continue;
-      if (!looksLikeRealCaptionText(raw)) continue;
-      // Must contain a name-like leaf child (the speaker header)
-      const childTexts = Array.from(t.children).map(c => cleanText(c.innerText || c.textContent || ''));
-      const descendantTexts = Array.from(t.querySelectorAll('div, span'))
-        .filter((el) => el.children.length === 0)
-        .map((el) => cleanText(el.innerText || el.textContent || ''));
-      const hasNameChild = [...childTexts, ...descendantTexts].some((ct) =>
-        ct && ct.length <= 40 && (
-          isSelfSpeakerLabel(ct) ||
-          (looksLikeName(ct) && !isNoise(ct))
-        )
-      );
-      if (!hasNameChild) continue;
-      // Accept short growing captions — Meet often updates mid-sentence without punctuation
-      if (/[.!?…]/.test(raw) || raw.length >= 8) {
-        blocks.add(t);
-      }
-    }
-
-    // Pass 2: for each block, find the BEST (deepest) block — the smallest
-    // element that still contains the full speech, to avoid double-processing
-    // parent + child.
-    const bestBlocks = new Set();
-    for (const b of blocks) {
-      let isNested = false;
-      for (const other of blocks) {
-        if (other !== b && other.contains(b)) { isNested = true; break; }
-      }
-      if (!isNested) bestBlocks.add(b);
-    }
-
-    // Pass 3: process each best block — extract speaker from within the block
-    // subtree, compute the delta since last seen, and emit.
-    for (const block of bestBlocks) {
-      const blockRaw = cleanText(block.innerText || block.textContent || '');
-      if (!blockRaw || blockRaw.length < 20) continue;
-      if (isNoise(blockRaw)) continue;
-
-      // Find speaker name inside the block's own subtree (leaf, short, name-like)
-      let speaker = '';
-      let isSelf = isSelfCaptionRow(block);
-      const subNodes = Array.from(block.querySelectorAll('div, span'));
-      const candidates = [block, ...subNodes];
-      for (const el of candidates) {
-        if (el === block) continue;
-        const t = cleanText(el.innerText || el.textContent || '');
-        if (!t || t.length > 40) continue;
-        if (el.children.length > 0) continue;
-        if (isSelfSpeakerLabel(t)) {
-          isSelf = true;
-          speaker = resolveSpeaker(t, { isSelf: true });
-          if (speaker) break;
-          continue;
-        }
-        if (!looksLikeName(t) || isNoise(t)) continue;
-        speaker = resolveSpeaker(t, { isSelf });
-        if (speaker) break;
-      }
-      if (!speaker) speaker = resolveSpeaker(extractBlockSpeaker(block), { isSelf });
-
-      // Strip any leading speaker-name prefix from the block text itself
-      // ("Milan Dasgupta: <speech>", "Milan Dasgupta <speech>", or Meet's
-      // own-caption form "M Milan Dasgupta <speech>"). Remove leading "M "
-      // first, then the name, repeatedly.
-      let speechText = cleanText(blockRaw);
-      if (speaker) {
-        const sp = speaker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        for (let i = 0; i < 3; i++) {
-          const before = speechText;
-          speechText = speechText
-            .replace(new RegExp('^M\\s+' + sp + '\\s*[:,]?\\s*', 'i'), '')
-            .replace(new RegExp('^' + sp + '\\s*[:,]?\\s*', 'i'), '')
-            .replace(new RegExp('^M\\s+', 'i'), '')
-            .trim();
-          if (speechText === before) break;
-        }
-        // Also strip a trailing name
-        speechText = speechText
-          .replace(new RegExp('\\s+' + sp + '\\s*[:,]?\\s*$', 'i'), '')
-          .trim();
-      }
-      speechText = cleanText(stripSpeakerPrefix(speechText));
-      if (!speechText || speechText.length < 2) continue;
-
-      // Cheap per-node skip when unchanged since last poll. finalizeCapture
-      // handles growth by content, so this is just an optimization, not the
-      // source of truth (Meet can recreate this node mid-sentence).
-      if (blockLastText.get(block) === speechText) continue;
-      blockLastText.set(block, speechText);
-
-      if (finalizeCapture(speaker, speechText, { isSelf })) processed = true;
-    }
-
-    return processed;
+    if (!panel) return [];
+    // Bail if a fallback lookup latched onto a page-wide container.
+    if (panel.getAttribute('role') !== 'region'
+      && (panel.querySelectorAll('div, span').length > 800 || (panel.innerText || '').length > 12000)) return [];
+    return parseCaptionRows(panel);
   }
 
   // ----- Strategy 2: legacy fallback selectors -----
@@ -2254,8 +2094,8 @@
     'div.nMcdL',
     'span[jsname="YS312"]',
     'span[jsname="tgaKEf"]',
-    '[role="region"][aria-label*="aption" i]',
   ];
+  const LEGACY_SPEAKER_SEL = MODERN_SPEAKER_SEL + ', [data-sender-name], .zs3M3d, .X43L3b, .zbA8L';
 
   function harvestLegacy() {
     for (const selector of LEGACY_SELECTORS) {
@@ -2290,7 +2130,10 @@
             }
           }
         } else {
-          const s = node.querySelector(MODERN_SPEAKER_SEL + ', [data-sender-name], .zs3M3d, .X43L3b, .zbA8L');
+          const names = Array.from(node.querySelectorAll(LEGACY_SPEAKER_SEL));
+          // Several names means this node holds several people's captions.
+          if (new Set(names.map(elementText)).size > 1) continue;
+          const s = names[0];
           if (s) {
             const n = (s.getAttribute('data-sender-name') || s.textContent || '').trim();
             isSelf = isSelfSpeakerLabel(n);
@@ -2298,6 +2141,8 @@
           }
         }
 
+        // Without a name this may not even be a caption (e.g. a chat message).
+        if (!speaker) continue;
         finalizeCapture(speaker, raw, { isSelf });
       }
     }
