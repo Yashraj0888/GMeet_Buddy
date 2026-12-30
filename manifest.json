@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AfterMeet",
-  "version": "3.5.9",
+  "version": "3.5.10",
   "description": "AfterMeet captures Google Meet captions, chats with AI about your meetings, generates summaries and action items, and keeps everything local.",
   "permissions": [
     "storage",
